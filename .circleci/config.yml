@@ -11,7 +11,7 @@ jobs:
     resource_class: windows.medium
     steps:
       - run:
-          name: One disposable offline compatibility experiment
+          name: One disposable offline compatibility experiment with independent WFP audit
           no_output_timeout: 15m
           command: |
             $ErrorActionPreference = 'Stop'
@@ -20,7 +20,8 @@ jobs:
             New-Item -Path $root -ItemType Directory | Out-Null
             $repo = Join-Path $root 'source'
             $report = Join-Path $root 'report'
-            New-Item -Path $repo,$report -ItemType Directory | Out-Null
+            $authority = Join-Path $root 'authority'
+            New-Item -Path $repo,$report,$authority -ItemType Directory | Out-Null
             function Run-Native { param([string]$Program,[string[]]$Arguments) & $Program @Arguments; if ($LASTEXITCODE -ne 0) { throw 'Native command failed' } }
             Run-Native git @('-C',$repo,'init','--quiet')
             Run-Native git @('-C',$repo,'fetch','--depth=1','--quiet',("https://github.com/" + 'alexrubskiy-blip/windows-tool-lab' + ".git"),$env:CIRCLE_SHA1)
@@ -36,6 +37,7 @@ jobs:
             $name = 'smoke' + [guid]::NewGuid().ToString('N').Substring(0,10)
             $secret = ConvertTo-SecureString ('aA1!' + [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
             $local = New-LocalUser -Name $name -Password $secret -Description 'Disposable synthetic test principal'
+            $p = $null
             try {
               $sid = $local.SID.Value
               $users = Get-LocalGroup -SID 'S-1-5-32-545'
@@ -44,18 +46,33 @@ jobs:
               }
               Run-Native icacls @($root,'/inheritance:r','/grant:r','*S-1-5-18:(OI)(CI)F','*S-1-5-32-544:(OI)(CI)F',('*'+$sid+':(OI)(CI)RX'))
               Run-Native icacls @($report,'/grant:r',('*'+$sid+':(OI)(CI)M'))
+              Run-Native icacls @($authority,'/inheritance:r','/grant:r','*S-1-5-18:(OI)(CI)F','*S-1-5-32-544:(OI)(CI)F',('*'+$sid+':(OI)(CI)RX'))
               $cred = [pscredential]::new(('.\' + $name),$secret)
-              $argsList = @('-I','-S','-B',(Join-Path $repo 'lab.py'),'run',$root)
+              $argsList = @('-I','-S','-B',(Join-Path $repo 'lab.py'),'run-wfp',$root)
+              & $py -I -S -B (Join-Path $repo 'lab.py') audit-prepare $root
+              if ($LASTEXITCODE -ne 0) { throw 'Independent audit unavailable' }
               # No arbitrary command, no inherited model credentials; trusted script creates a minimal child environment.
               $p = Start-Process -FilePath $py -ArgumentList $argsList -Credential $cred -LoadUserProfile -WorkingDirectory $root -RedirectStandardOutput (Join-Path $report 'stdout.txt') -RedirectStandardError (Join-Path $report 'stderr.txt') -PassThru
-              if (-not $p.WaitForExit(480000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; throw 'Lab timeout' }
+              $null = $p.Handle
+              & $py -I -S -B (Join-Path $repo 'lab.py') observe-wfp $root ([string]$p.Id)
+              $observerCode = $LASTEXITCODE
+              if ($observerCode -ne 0) {
+                if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $p.WaitForExit(10000) | Out-Null }
+                if (Test-Path (Join-Path $report 'stdout.txt')) { Get-Content (Join-Path $report 'stdout.txt') -TotalCount 40 }
+                throw 'Independent WFP observation failed'
+              }
+              if (-not $p.WaitForExit(95000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; throw 'Lab timeout' }
               if (Test-Path (Join-Path $report 'stdout.txt')) { Get-Content (Join-Path $report 'stdout.txt') -TotalCount 30 }
               if ($p.ExitCode -ne 0) { throw ('Blocked by isolation/runtime gate: ' + $p.ExitCode) }
               $r = Get-Content (Join-Path $report 'result.json') -Raw | ConvertFrom-Json
-              if ($r.status -ne 'offline_compatibility_pass' -or $r.live -ne $false -or $r.production_admission -ne $false) { throw 'Invalid result' }
+              if ($r.status -ne 'offline_compatibility_pass' -or $r.live -ne $false -or $r.production_admission -ne $false -or $r.results.Count -ne 3 -or @($r.results | Where-Object {$_.independent_wfp_corroborated -ne $true}).Count -ne 0) { throw 'Invalid result' }
               Write-Host 'LAB_RUNTIME_COMPATIBILITY_PASS (offline only)'
             } finally {
-              Remove-LocalUser -Name $name -ErrorAction Stop
+              try {
+                if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $p.WaitForExit(10000) | Out-Null }
+                & $py -I -S -B (Join-Path $repo 'lab.py') audit-restore $root
+                if ($LASTEXITCODE -ne 0) { throw 'Audit restoration failed' }
+              } finally { Remove-LocalUser -Name $name -ErrorAction Stop }
             }
 workflows:
   bounded_lab:
