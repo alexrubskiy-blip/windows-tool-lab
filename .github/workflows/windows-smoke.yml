@@ -1,0 +1,61 @@
+name: Windows isolated tool compatibility
+on:
+  push:
+    paths:
+      - '.github/workflows/windows-smoke.yml'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: standalone-windows-smoke
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Run one disposable offline compatibility experiment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REPOSITORY -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $env:GITHUB_SHA -notmatch '^[a-f0-9]{40}$') { throw 'Invalid checkout identity' }
+          $root = Join-Path 'C:\' ('ToolSmoke-' + [guid]::NewGuid().ToString('N'))
+          New-Item -Path $root -ItemType Directory | Out-Null
+          $repo = Join-Path $root 'source'
+          $report = Join-Path $root 'report'
+          New-Item -Path $repo,$report -ItemType Directory | Out-Null
+          function Run-Native { param([string]$Program,[string[]]$Arguments) & $Program @Arguments; if ($LASTEXITCODE -ne 0) { throw 'Native command failed' } }
+          Run-Native git @('-C',$repo,'init','--quiet')
+          Run-Native git @('-C',$repo,'fetch','--depth=1','--quiet',("https://github.com/" + $env:GITHUB_REPOSITORY + ".git"),$env:GITHUB_SHA)
+          Run-Native git @('-C',$repo,'checkout','--quiet','--detach','FETCH_HEAD')
+          if ((& git -C $repo rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'Checkout mismatch' }
+          $py=(Get-Command python.exe -ErrorAction Stop).Source
+          & $py -I -S -B -c "import sys,struct; assert sys.version_info[:2] >= (3,11) and sys.version_info[:2] < (3,15) and struct.calcsize('P')==8; print('PYTHON',sys.version.split()[0])"
+          if ($LASTEXITCODE -ne 0) { throw 'Python requirement failed' }
+          Write-Host ('WINDOWS_BUILD=' + [Environment]::OSVersion.Version.Build)
+          # Public release downloads only; no provider access or project files.
+          & $py -I -S -B (Join-Path $repo 'lab.py') stage $root
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned artifacts failed' }
+          $name = 'smoke' + [guid]::NewGuid().ToString('N').Substring(0,10)
+          $secret = ConvertTo-SecureString ('aA1!' + [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+          $local = New-LocalUser -Name $name -Password $secret -Description 'Disposable synthetic test principal'
+          try {
+            $sid = $local.SID.Value
+            $users = Get-LocalGroup -SID 'S-1-5-32-545'
+            if (-not (Get-LocalGroupMember -Group $users.Name | Where-Object {$_.SID.Value -eq $sid})) {
+              Add-LocalGroupMember -Group $users.Name -Member $local
+            }
+            Run-Native icacls @($root,'/inheritance:r','/grant:r','*S-1-5-18:(OI)(CI)F','*S-1-5-32-544:(OI)(CI)F',('*'+$sid+':(OI)(CI)RX'))
+            Run-Native icacls @($report,'/grant:r',('*'+$sid+':(OI)(CI)M'))
+            $cred = [pscredential]::new(('.\' + $name),$secret)
+            $argsList = @('-I','-S','-B',(Join-Path $repo 'lab.py'),'run',$root)
+            # No arbitrary command, no inherited model credentials; trusted script creates a minimal child environment.
+            $p = Start-Process -FilePath $py -ArgumentList $argsList -Credential $cred -LoadUserProfile -WorkingDirectory $root -RedirectStandardOutput (Join-Path $report 'stdout.txt') -RedirectStandardError (Join-Path $report 'stderr.txt') -PassThru
+            if (-not $p.WaitForExit(480000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; throw 'Lab timeout' }
+            if (Test-Path (Join-Path $report 'stdout.txt')) { Get-Content (Join-Path $report 'stdout.txt') -TotalCount 30 }
+            if ($p.ExitCode -ne 0) { throw ('Blocked by isolation/runtime gate: ' + $p.ExitCode) }
+            $r = Get-Content (Join-Path $report 'result.json') -Raw | ConvertFrom-Json
+            if ($r.status -ne 'offline_compatibility_pass' -or $r.live -ne $false -or $r.production_admission -ne $false) { throw 'Invalid result' }
+            Write-Host 'LAB_RUNTIME_COMPATIBILITY_PASS (offline only)'
+          } finally {
+            Remove-LocalUser -Name $name -ErrorAction Stop
+          }
