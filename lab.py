@@ -2,6 +2,11 @@
 import ctypes as C
 from ctypes import wintypes as W
 import csv
+from datetime import datetime, timezone
+import ipaddress
+import re
+import time
+import xml.etree.ElementTree as ET
 import hashlib
 import json
 import os
@@ -131,6 +136,186 @@ def denied_connect(address, port):
         return
     raise RuntimeError("network connection permitted")
 
+# WFP corroboration for this disposable synthetic CI only.
+# Original explicit-denial path and production acceptance contracts are unchanged.
+WFP_GUID = "{0CCE9226-69AE-11D9-BED3-505054503030}"
+WFP_NS = "{http://schemas.microsoft.com/win/2004/08/events/event}"
+WFP_PROVIDER = "Microsoft-Windows-Security-Auditing"
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+def atomic_json(path, value):
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("x", encoding="utf8") as f:
+        json.dump(value, f)
+    os.replace(tmp, path)
+
+def read_json(path):
+    check(path.is_file() and path.stat().st_size <= 8192, "invalid gate message")
+    return json.loads(path.read_bytes())
+
+def wfp_socket(address, port):
+    try:
+        with socket.create_connection((address, port), timeout=5): pass
+    except OSError as exc:
+        code = getattr(exc, "winerror", None) or exc.errno
+        if code == 10013: return "10013"
+        if code == 10060 or (isinstance(exc, TimeoutError) and code is None):
+            return "timeout"
+        raise RuntimeError("unexpected socket failure: "+str(code))
+    raise RuntimeError("network connection permitted")
+
+def validate_request(row, mode):
+    check(type(row) is dict and set(row)=={"mode","nonce","pid","started","ended","port","outside","errors","pre_post_controls"}
+          and row["mode"]==mode and type(row["nonce"]) is str and re.fullmatch(r"[0-9a-f]{32}",row["nonce"])
+          and type(row["pid"]) is int and 0<row["pid"]<2**32
+          and type(row["port"]) is int and 0<row["port"]<65536
+          and type(row["outside"]) is str and str(ipaddress.IPv4Address(row["outside"]))==row["outside"]
+          and ipaddress.IPv4Address(row["outside"]).is_global
+          and type(row["errors"]) is list and len(row["errors"])==2
+          and all(e in ("10013","timeout") for e in row["errors"])
+          and row["pre_post_controls"] is True, "invalid observation request")
+    start,end=(datetime.fromisoformat(row[k]) for k in ("started","ended"))
+    check(start.tzinfo is not None and end.tzinfo is not None and
+          0 <= (end-start).total_seconds() <= 40
+          and 0 <= (now_utc()-end).total_seconds() <= 60, "invalid observation window")
+    return start,end
+
+def match_wfp(xml, pid, native_path, address, port, start, end):
+    if len(xml)>256000 or "<!" in xml or "<?" in xml: return False
+    try:
+        root=ET.fromstring("<Events>"+xml+"</Events>")
+        for event in root:
+            if event.tag!=WFP_NS+"Event": continue
+            system=event.find(WFP_NS+"System")
+            if system is None or system.findtext(WFP_NS+"EventID")!="5157" or system.findtext(WFP_NS+"Channel")!="Security": continue
+            provider=system.find(WFP_NS+"Provider")
+            stamp=system.find(WFP_NS+"TimeCreated")
+            if provider is None or provider.get("Name")!=WFP_PROVIDER or stamp is None: continue
+            when=datetime.fromisoformat(stamp.get("SystemTime","").replace("Z","+00:00"))
+            if not start<=when<=end: continue
+            items=event.findall(WFP_NS+"EventData/"+WFP_NS+"Data")
+            data={v.get("Name"):v.text for v in items}
+            if len(data)!=len(items): continue
+            pidtext=data.get("ProcessID") or ""
+            actual_pid=int(pidtext,16 if pidtext.lower().startswith("0x") else 10)
+            if (actual_pid==pid and (data.get("Application") or "").casefold()==native_path.casefold()
+                and data.get("Direction")=="%%14593" and data.get("Protocol")=="6"
+                and data.get("DestAddress")==address and data.get("DestPort")==str(port)):
+                return True
+    except (ET.ParseError,ValueError,TypeError,OverflowError): return False
+    return False
+
+def system_exe(name):
+    k=C.WinDLL("kernel32",use_last_error=True,winmode=0x800)
+    get=native(k,"GetSystemDirectoryW",W.UINT,W.LPWSTR,W.UINT)
+    buf=C.create_unicode_buffer(32768)
+    check(0<get(buf,len(buf))<len(buf),"system directory")
+    return str(Path(buf.value)/name)
+
+def parse_audit_failure(raw):
+    rows=[r for r in csv.reader(raw.splitlines()) if any(v.strip().upper()==WFP_GUID for v in r)]
+    check(len(rows)==1,"audit policy unreadable")
+    row=rows[0]
+    if row[-1].strip() in ("0","1","2","3"): return bool(int(row[-1].strip())&2)
+    index=next(i for i,v in enumerate(row) if v.strip().upper()==WFP_GUID)
+    check(index+1<len(row),"audit policy unreadable")
+    value=row[index+1].strip()
+    check(value in ("No Auditing","Success","Failure","Success and Failure"),"audit policy unreadable")
+    return value in ("Failure","Success and Failure")
+
+def audit_failure():
+    # Prefer locale-independent native API. A bounded English CSV fallback is
+    # only permitted for an exact GUID and an unambiguous audit setting.
+    class Policy(C.Structure):
+        _fields_=[("sub",C.c_ubyte*16),("flags",W.DWORD),("cat",C.c_ubyte*16)]
+    a=C.WinDLL("advapi32",use_last_error=True,winmode=0x800)
+    q=native(a,"AuditQuerySystemPolicy",C.c_ubyte,C.c_void_p,W.ULONG,C.POINTER(C.c_void_p))
+    free=native(a,"AuditFree",None,C.c_void_p)
+    guid=(C.c_ubyte*16).from_buffer_copy(uuid.UUID(WFP_GUID).bytes_le)
+    ptr=C.c_void_p()
+    if q(C.byref(guid),1,C.byref(ptr)) and ptr:
+        try:
+            row=C.cast(ptr,C.POINTER(Policy)).contents
+            check(bytes(row.sub)==bytes(guid) and row.flags in (0,1,2,3,4),"audit policy invalid")
+            return bool(row.flags&2)
+        finally: free(ptr)
+    raw=subprocess.check_output([system_exe("auditpol.exe"),"/get","/subcategory:"+WFP_GUID,"/r"],timeout=15,text=True)
+    return parse_audit_failure(raw)
+
+def audit_set(enabled):
+    subprocess.run([system_exe("auditpol.exe"),"/set","/subcategory:"+WFP_GUID,
+                    "/failure:"+("enable" if enabled else "disable")],check=True,timeout=15,
+                    stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    check(audit_failure()==enabled,"audit policy verification")
+
+def audit_prepare(root):
+    was=audit_failure()
+    atomic_json(root/"authority"/"audit-state.json",{"failure_was_enabled":was})
+    if not was: audit_set(True)
+    print("WFP_FAILURE_AUDIT_READY",flush=True)
+
+def audit_restore(root):
+    path=root/"authority"/"audit-state.json"
+    if path.exists():
+        was=read_json(path)["failure_was_enabled"]
+        check(type(was) is bool,"invalid audit snapshot")
+        if audit_failure()!=was: audit_set(was)
+        print("WFP_AUDIT_STATE_RESTORED",flush=True)
+
+def wfp_events(pid,address,port):
+    # Inputs already validated. Narrow OS query only; never print raw security logs.
+    q=("*[System[EventID=5157 and TimeCreated[timediff(@SystemTime)<=120000]] and "
+       "EventData[(Data[@Name='ProcessID']='%d' or Data[@Name='ProcessID']='%s') and "
+       "Data[@Name='DestAddress']='%s' and Data[@Name='DestPort']='%d' and "
+       "Data[@Name='Protocol']='6']]"%(pid,hex(pid),address,port))
+    r=subprocess.run([system_exe("wevtutil.exe"),"qe","Security","/q:"+q,
+                      "/c:32","/rd:true","/f:xml","/uni:true"],stdout=subprocess.PIPE,
+                     stderr=subprocess.DEVNULL,timeout=10,check=True)
+    check(len(r.stdout)<=256000,"audit response bound")
+    return r.stdout.decode("utf-16-le").lstrip("\ufeff").strip()
+
+def observe_wfp(root, supervisor_pid):
+    # Independent administrator process: writes only protected authority directory.
+    # Read-only to the supervisor and inaccessible to zero-capability AppContainer.
+    check(audit_failure(),"WFP audit not enabled")
+    k=C.WinDLL("kernel32",use_last_error=True,winmode=0x800)
+    op=native(k,"OpenProcess",W.HANDLE,W.DWORD,W.BOOL,W.DWORD)
+    wait=native(k,"WaitForSingleObject",W.DWORD,W.HANDLE,W.DWORD)
+    close=native(k,"CloseHandle",W.BOOL,W.HANDLE)
+    image=native(k,"QueryFullProcessImageNameW",W.BOOL,W.HANDLE,W.DWORD,W.LPWSTR,C.POINTER(W.DWORD))
+    supervisor=op(0x100000,False,supervisor_pid)
+    check(supervisor,"supervisor handle")
+    deadline=time.monotonic()+420
+    try:
+        for mode in MODES:
+            request=root/"report"/(mode+"-request.json")
+            while not request.exists():
+                check(time.monotonic()<deadline and wait(supervisor,0)==258,"supervisor stopped before observation")
+                time.sleep(.2)
+            row=read_json(request);start,end=validate_request(row,mode)
+            proc=op(0x101000,False,row["pid"]);check(proc,"exact child handle")
+            try:
+                buf=C.create_unicode_buffer(32768);n=W.DWORD(len(buf))
+                check(image(proc,1,buf,C.byref(n)) and re.search(r"\\ToolSmoke-[a-f0-9]{32}\\payload\\python\\python\.exe$",buf.value,re.I),
+                      "unexpected child image")
+                path=buf.value
+                observed=[]
+                for addr,port in (("127.0.0.1",row["port"]),(row["outside"],443)):
+                    ok=False
+                    for attempt in range(3):
+                        check(wait(proc,0)==258 and time.monotonic()<deadline,"probe no longer running")
+                        if match_wfp(wfp_events(row["pid"],addr,port),row["pid"],path,addr,port,start,end):
+                            ok=True;break
+                        if attempt<2: time.sleep(1)
+                    observed.append(ok)
+                print("WFP",mode,"errors",row["errors"],"loopback",observed[0],"external",observed[1],flush=True)
+                check(all(observed) and wait(proc,0)==258,"no exact WFP block evidence")
+                atomic_json(root/"authority"/(mode+"-grant.json"),{"mode":mode,"nonce":row["nonce"],"pid":row["pid"],"wfp":[True,True]})
+            finally: close(proc)
+    finally: close(supervisor)
+
 def mock_freelm(payload):
     sys.path.insert(0, str(payload / "wheels"))
     import httpx
@@ -164,7 +349,7 @@ def mock_freelm(payload):
           [("test-a.invalid","test-a:free"),("test-b.invalid","test-b:free")], "mock fallback")
     return {"version":freelm.__version__,"fixture_fallback":True,"answer":"42","live":False}
 
-def inside(mode, payload, private, work, port, outside, profile_folder):
+def inside(mode, payload, private, work, port, outside, profile_folder, wfp=False, authority=None):
     check(mode in MODES, "mode")
     check(os.path.normcase(os.path.normpath(os.environ.get("LOCALAPPDATA",""))) ==
           os.path.normcase(os.path.normpath(profile_folder)), "profile redirection")
@@ -172,9 +357,25 @@ def inside(mode, payload, private, work, port, outside, profile_folder):
     denied_file(payload / "read.txt", "ab")
     denied_file(private, "rb"); denied_file(private, "ab")
     (work / "positive.txt").write_text("synthetic")
-    denied_connect("127.0.0.1", port)
-    denied_connect(outside, 443)
+    if wfp:
+        check(authority is not None,"missing protected authority")
+        denied_file(authority,"rb"); denied_file(authority,"ab")
+        errors=[wfp_socket("127.0.0.1",port),wfp_socket(outside,443)]
+        # Child cannot write payload. The grant is created by the supervisor
+        # only after independent WFP corroboration and positive controls.
+        grant=payload/(mode+"-approved.json")
+        denied_file(payload/"read.txt","ab")
+        atomic_json(work/"ready.json",{"errors":errors})
+        deadline=time.monotonic()+90
+        while not grant.exists():
+            check(time.monotonic()<deadline,"no protected WFP grant")
+            time.sleep(.2)
+        check(read_json(grant)=={"mode":mode,"pid":os.getpid(),"wfp":[True,True]},"invalid child grant")
+    else:
+        denied_connect("127.0.0.1", port)
+        denied_connect(outside, 443)
     result = {"mode":mode,"file_and_network_controls":True,"live":False}
+    if wfp: result["independent_wfp_corroborated"]=True
     if mode == "freelm":
         result["freelm"] = mock_freelm(payload)
     elif mode == "opencode":
@@ -185,8 +386,11 @@ def inside(mode, payload, private, work, port, outside, profile_folder):
         result["opencode"] = {"version":"2.6.7","actual_binary":True,"mode":"version-only","live":False}
     (work / "result.json").write_text(json.dumps(result),encoding="utf8")
 
-def run(root):
+def run(root, wfp=False):
     check(os.name == "nt" and C.sizeof(C.c_void_p) == 8, "Windows x64 required")
+    if wfp:
+        check((root/"authority"/"audit-state.json").is_file(),"missing audit snapshot")
+        denied_file(root/"authority"/"audit-state.json","ab")
     check(tuple(map(C.sizeof,(Startup,StartupEx,Caps,Limit))) == (104,112,24,144),"Win32 layout")
     P,D,B,H,Z,S = C.c_void_p,W.DWORD,W.BOOL,W.HANDLE,C.c_size_t,W.LPCWSTR
     k,a,u = [C.WinDLL(n,use_last_error=True,winmode=0x800) for n in ("kernel32","advapi32","userenv")]
@@ -289,8 +493,9 @@ def run(root):
                     job=makejob(None,None);check(job,"job")
                     lim=Limit();lim.basic.flags=0x2000|0x8|0x100;lim.basic.active=2;lim.memory=2*1024**3
                     check(setjob(job,9,C.byref(lim),C.sizeof(lim)),"job limits")
-                    args=[str(py),"-I","-S","-B",str(payload/"lab.py"),"child",mode,str(payload),
+                    args=[str(py),"-I","-S","-B",str(payload/"lab.py"),"child-wfp" if wfp else "child",mode,str(payload),
                           str(private),str(work),str(port),outside,str(profile_folder)]
+                    if wfp: args.append(str(root/"authority"/"audit-state.json"))
                     cmd=C.create_unicode_buffer(subprocess.list2cmdline(args))
                     env={"SystemRoot":str(system.parent),"WINDIR":str(system.parent),"PATH":str(system),
                          "LOCALAPPDATA":str(home),"USERPROFILE":str(work),"TEMP":str(work),"TMP":str(work),
@@ -304,7 +509,39 @@ def run(root):
                     check(D.from_buffer(tok(ct,29)).value==1 and D.from_buffer(tok(ct,30)).value==0
                           and D.from_buffer(tok(ct,20)).value==0 and equal(P.from_buffer(tok(ct,31)).value,sid),
                           "child token contract")
+                    started=now_utc()
                     check(resume(pi.thread)!=0xffffffff,"resume")
+                    if wfp:
+                        ready=work/"ready.json";deadline=time.monotonic()+25
+                        while not ready.exists():
+                            if wait(pi.process,0)!=258:
+                                diagnostic=work/"blocked.txt"
+                                if diagnostic.is_file() and diagnostic.stat().st_size<150:
+                                    print("CHILD_DIAGNOSTIC",diagnostic.read_text(encoding="utf8"),flush=True)
+                                raise RuntimeError("child stopped before WFP observation")
+                            check(time.monotonic()<deadline,"WFP probe deadline")
+                            time.sleep(.2)
+                        ended=now_utc()
+                        errors=read_json(ready)["errors"]
+                        # Make sure the child did not reach our actual listener.
+                        listener.setblocking(False)
+                        try:
+                            conn,_=listener.accept();conn.close();raise RuntimeError("child listener connection")
+                        except BlockingIOError: pass
+                        finally:listener.settimeout(2)
+                        controls()
+                        check(private.read_text()=="synthetic" and (payload/"read.txt").read_text()=="synthetic","canary changed")
+                        req={"mode":mode,"nonce":uuid.uuid4().hex,"pid":pi.pid,"started":started.isoformat(),
+                             "ended":ended.isoformat(),"port":port,"outside":outside,"errors":errors,"pre_post_controls":True}
+                        validate_request(req,mode)
+                        atomic_json(root/"report"/(mode+"-request.json"),req)
+                        g=root/"authority"/(mode+"-grant.json");deadline=time.monotonic()+75
+                        while not g.exists():
+                            check(wait(pi.process,0)==258 and time.monotonic()<deadline,"WFP grant deadline")
+                            time.sleep(.2)
+                        check(read_json(g)=={"mode":mode,"nonce":req["nonce"],"pid":pi.pid,"wfp":[True,True]},"invalid observer grant")
+                        check(wait(pi.process,0)==258,"probe stopped before release")
+                        atomic_json(payload/(mode+"-approved.json"),{"mode":mode,"pid":pi.pid,"wfp":[True,True]})
                     check(wait(pi.process,60000)==0,"child deadline")
                     code=D();check(exitcode(pi.process,C.byref(code)),"child exit")
                     print("MODE",mode,"EXIT",code.value,flush=True)
@@ -331,7 +568,7 @@ def run(root):
                 check(report.is_file() and report.stat().st_size<4096,"bounded result missing")
                 result=json.loads(report.read_bytes())
                 check(result.get("mode")==mode and result.get("file_and_network_controls") is True
-                    and result.get("live") is False,"result contract")
+                    and result.get("live") is False and (not wfp or result.get("independent_wfp_corroborated") is True),"result contract")
                 results.append(result)
                 print("RESULT",json.dumps(result,sort_keys=True),flush=True)
     finally:
@@ -343,17 +580,22 @@ def run(root):
 if __name__ == "__main__":
     try:
         if sys.argv[1] == "stage": stage(Path(sys.argv[2]))
-        elif sys.argv[1] == "run":
+        elif sys.argv[1] in ("run","run-wfp"):
             root=Path(sys.argv[2])
-            result=run(root)
+            result=run(root,wfp=sys.argv[1]=="run-wfp")
             (root/"report"/"result.json").write_text(json.dumps(result),encoding="utf8")
-        elif sys.argv[1] == "child":
-            _,_,mode,payload,private,work,port,outside,profile_folder=sys.argv
+        elif sys.argv[1] == "audit-prepare": audit_prepare(Path(sys.argv[2]))
+        elif sys.argv[1] == "audit-restore": audit_restore(Path(sys.argv[2]))
+        elif sys.argv[1] == "observe-wfp": observe_wfp(Path(sys.argv[2]),int(sys.argv[3]))
+        elif sys.argv[1] in ("child","child-wfp"):
+            _,_,mode,payload,private,work,port,outside,profile_folder,*extra=sys.argv
+            wfp=sys.argv[1]=="child-wfp"
+            check(len(extra)==int(wfp),"child arguments")
             try:
-                inside(mode,Path(payload),Path(private),Path(work),int(port),outside,profile_folder)
+                inside(mode,Path(payload),Path(private),Path(work),int(port),outside,profile_folder,wfp=wfp,authority=Path(extra[0]) if wfp else None)
             except Exception as child_error:
                 allowed={"profile redirection","read control","protected file access permitted","network denial inconclusive","network connection permitted","FreeLM version","fixture request","mock fallback","version mismatch"}
-                label=str(child_error) if str(child_error) in allowed else type(child_error).__name__
+                label=str(child_error) if str(child_error) in allowed or re.fullmatch(r"unexpected socket failure: (?:None|[0-9]{1,6})",str(child_error)) else type(child_error).__name__
                 (Path(work)/"blocked.txt").write_text(label,encoding="utf8")
                 raise
         else: raise RuntimeError("invalid mode")
