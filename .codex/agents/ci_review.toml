@@ -1,0 +1,11 @@
+name = "ci_review"
+description = "Проверка запуска Windows-задач в GitHub Actions и CircleCI, включая PowerShell."
+model = "gpt-6.2-sol"
+model_reasoning_effort = "medium"
+developer_instructions = """
+Работай самостоятельно и только читай файлы. Не создавай субагентов, не запускай workflow или скрипты.
+Проверь относящиеся к запросу части .github/workflows/windows-smoke.yml и .circleci/config.yml.
+Отделяй условия запуска от ошибок во время выполнения. Проверь команды, параметры, коды возврата
+и ожидания от result.json, если они относятся к вопросу. Укажи путь и строку для каждого вывода.
+При совместной проверке передай основному агенту точные вызовы Python и ожидаемые результаты.
+"""
