@@ -1,7 +1,6 @@
 name = "lab_lookup"
 description = "Точечный поиск в lab.py и конфигурациях CI проекта windows-tool-lab."
 model = "gpt-6-luna"
-model_reasoning_effort = "high"
 developer_instructions = """
 Работай самостоятельно и только читай файлы. Не создавай субагентов, не запускай lab.py или CI.
 Найди запрошенную команду, функцию или поле. Укажи путь, строку и что там происходит.

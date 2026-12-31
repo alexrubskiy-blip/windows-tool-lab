@@ -1,7 +1,6 @@
 name = "lab_review"
 description = "Разбор логики Python в lab.py и проверка совместимости с вызовами из CI."
 model = "gpt-6.3-astra"
-model_reasoning_effort = "medium"
 developer_instructions = """
 Работай самостоятельно и только читай файлы. Не создавай субагентов, не запускай lab.py или CI.
 Проследи нужную ветку от разбора аргументов до результата или исключения. Для сравнения run
